@@ -1,0 +1,108 @@
+#ifndef THREAD_SAFE_QUEUE_H
+#define THREAD_SAFE_QUEUE_H
+
+#include "NextNode.h"
+#include <atomic>
+#include "HazardPointerReclaimer.h"
+#include "HazardPointerOwner.h"
+#include <iostream>
+#include <mutex>
+
+
+template<typename T>
+class ThreadSafeQueue {
+public:
+    bool try_pop(T &result) {
+        std::lock_guard<std::mutex> lock(HazardPointerContainer::containerMutex);
+        std::atomic<void*>& hazardPointer = HazardPointerOwner::getHazardPointerOwner();
+        
+        while (true) {
+            NextNode<T>* currentHead = head.load();
+            NextNode<T>* currentTail = tail.load();
+            NextNode<T>* nextNode = currentHead->next.load();
+            
+            // Protect the next node
+            hazardPointer.store(nextNode);
+            
+            // Check consistency
+            if (currentHead != head.load()) {
+                continue;
+            }
+            
+            // Check if queue is empty or tail is falling behind
+            if (currentHead == currentTail) {
+                if (nextNode == nullptr) {
+                    // Queue is empty
+                    hazardPointer.store(nullptr);
+                    return false;
+                }
+                // Tail is falling behind, try to advance it
+                tail.compare_exchange_strong(currentTail, nextNode);
+            } else {
+                // Queue is not empty, we can pop
+                if (nextNode == nullptr) {
+                    continue; // Inconsistent state, retry
+                }
+                
+                // Read value before CAS
+                T data = std::move(nextNode->data);
+                
+                // Try to swing head to the next node
+                if (head.compare_exchange_strong(currentHead, nextNode)) {
+                    hazardPointer.store(nullptr);
+                    result = std::move(data);
+                    
+                    // Delete the old dummy node
+                    if (HazardPointerReclaimer::isHazardous(currentHead)) {
+                        HazardPointerReclaimer::reclaim_later(currentHead);
+                    } else {
+                        delete currentHead;
+                    }
+                    
+                    HazardPointerReclaimer::reclaimNodesWithNoHazards();
+                    return true;
+                }
+            }
+        }
+    }
+    
+    void push(T&& data) {
+        std::lock_guard<std::mutex> lock(HazardPointerContainer::containerMutex);
+        NextNode<T>* newNode = new NextNode<T>(std::move(data));
+        
+        while (true) {
+            NextNode<T>* currentTail = tail.load();
+            NextNode<T>* nextNode = currentTail->next.load();
+            
+            // Check if tail has been moved
+            if (currentTail != tail.load()) {
+                continue;
+            }
+            
+            if (nextNode == nullptr) {
+                // Tail is pointing to the last node
+                if (currentTail->next.compare_exchange_strong(nextNode, newNode)) {
+                    // Successfully linked the new node
+                    // Try to move tail forward (okay if it fails)
+                    tail.compare_exchange_strong(currentTail, newNode);
+                    return;
+                }
+            } else {
+                // Tail is falling behind, try to advance it
+                tail.compare_exchange_strong(currentTail, nextNode);
+            }
+        }
+    }
+    
+    ThreadSafeQueue() {
+        NextNode<T>* dummyNode = new NextNode<T>();
+        head.store(dummyNode);
+        tail.store(dummyNode);
+    }
+    
+    ~ThreadSafeQueue() {}
+    
+private:
+    std::atomic<NextNode<T>*> head, tail;
+};
+#endif
