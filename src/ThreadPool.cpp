@@ -14,7 +14,11 @@ ThreadPool::ThreadPool(const std::size_t numberOfThreads) : done (false), taskQu
 }
 
 ThreadPool::~ThreadPool () {
-  done.store (true);
+  {
+    std::lock_guard<std::mutex> lock (wakeMutex);
+    done.store (true);
+  }
+  wakeCondition.notify_all ();
 
   for (auto &thread : workerThreads) {
     thread.join();
@@ -24,11 +28,24 @@ ThreadPool::~ThreadPool () {
 void ThreadPool::threadWork (std::size_t slot) {
   while (done.load() == false) {
     FunctionWrapper task;
-    if (taskQueue.pop(task, slot)) {
+    bool gotTask = taskQueue.popAny (task, slot);
+
+    if (!gotTask) {
+      std::unique_lock<std::mutex> lock (wakeMutex);
+      wakeCondition.wait (lock, [&] {
+        return done.load() || (gotTask = taskQueue.popAny (task, slot));
+      });
+    }
+
+    if (gotTask) {
       task();
-    } else {
-      std::this_thread::yield();
     }
   }
 }
 
+void ThreadPool::wakeWorker () {
+
+  { std::lock_guard<std::mutex> lock (wakeMutex); }
+
+  wakeCondition.notify_one ();
+}

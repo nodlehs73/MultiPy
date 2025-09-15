@@ -55,6 +55,8 @@ void bindTensor (py::module& m, const std::string& className) {
 
     .def ("__len__", &Tensor<T>::getDataSize)
     .def ("__matmul__", &Tensor<T>::matrixMultiplication)
+    .def ("matmul_parallel", &Tensor<T>::matrixMultiplicationParallel, py::call_guard<py::gil_scoped_release>())
+    .def ("matmul_parallel_naive", &Tensor<T>::matrixMultiplicationParallelNaive, py::call_guard<py::gil_scoped_release>())
     .def ("__getitem__", &Tensor<T>::getItem)
     .def ("__setitem__", &Tensor<T>::setItem);
 }

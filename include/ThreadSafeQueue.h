@@ -34,6 +34,16 @@ public:
     return false;
   }
 
+  bool popAny (T& result, std::size_t preferredSlot) {
+    for (std::size_t offset = 0; offset < slots_; ++offset) {
+      if (pop (result, (preferredSlot + offset) % slots_)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   void push (T&& data) {
     std::size_t slot = rand() % slots_;
     

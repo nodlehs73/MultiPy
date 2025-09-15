@@ -1,0 +1,8 @@
+.DS_Store
+.idea/
+__pycache__/
+CMakeFiles/
+CMakeCache.txt
+Makefile
+cmake_install.cmake
+*.so

@@ -15,9 +15,13 @@
 #include <thread>
 #include <optional>
 #include <future>
+#include <functional>
+#include <format>
+#include <iostream>
+#include <string>
+#include <stdexcept>
 
 #include "ThreadPool.h"
-
 namespace py = pybind11;
 
 template<typename T>
@@ -51,7 +55,7 @@ public:
 
   std::size_t getIndex (const std::vector<std::size_t> &indices) const {
     if (indices.size() != shape_.size()) {
-      throw "Wrong number of indices";
+      throw std::invalid_argument ("Wrong number of indices");
     }
 
     std::size_t index = 0;
@@ -59,8 +63,8 @@ public:
       index += suffixProd_[i] * indices[i];
     }
 
-    if (index > data_.size()) {
-      throw "Index out of range\n";
+    if (index >= data_.size()) {
+      throw std::out_of_range ("Index out of range");
     }
     return index;
   }
@@ -99,14 +103,18 @@ public:
 
   T max () {
     auto myMax = [biggest = std::optional<T> {}] (const T& value) mutable -> std::optional<T> {
-      if (!biggest || value > biggest) {
-        *biggest = value;
+      if (!biggest || value > *biggest) {
+        biggest = value;
       }
 
       return biggest;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (myMax);
+    if (data_.empty ()) {
+      throw std::runtime_error ("max of an empty tensor");
+    }
+
+    FutureVectorOptional futureVector = splitAndGetFutureVector (myMax);
 
     std::optional<T> biggestElement;
     for (auto& future : futureVector) {
@@ -118,14 +126,18 @@ public:
 
   T min () {
     auto myMin = [smallest = std::optional<T> {}] (const T& value) mutable -> std::optional<T> {
-      if (!smallest || value < smallest) {
-        *smallest = value;
+      if (!smallest || value < *smallest) {
+        smallest = value;
       }
 
       return smallest;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (myMin);
+    if (data_.empty ()) {
+      throw std::runtime_error ("min of an empty tensor");
+    }
+
+    FutureVectorOptional futureVector = splitAndGetFutureVector (myMin);
 
     std::optional<T> smallestElement;
     for (auto& future : futureVector) {
@@ -142,7 +154,7 @@ public:
       return runningSum;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (mySum);
+    FutureVectorOptional futureVector = splitAndGetFutureVector (mySum);
 
     T sum = 0;
     for (auto& future : futureVector) {
@@ -153,6 +165,10 @@ public:
   }
 
   T mean () {
+    if (data_.empty ()) {
+      throw std::runtime_error ("mean of an empty tensor");
+    }
+
     return sum () / static_cast<T> (data_.size());
   }
 
@@ -166,7 +182,7 @@ public:
 
   Tensor operator + (const Tensor& other) const {
     if (shape_ != other.shape_) {
-      throw "Shapes don't match on addition operation between tensors";
+      throw std::invalid_argument ("Shapes don't match on addition operation between tensors");
     }
 
     Tensor copyTensor (*this);
@@ -179,7 +195,7 @@ public:
   Tensor& operator += (const Tensor& other) {
     if (!checkShapes (other)) {
 
-      throw "Shapes don't match on subtraction between tensors";
+      throw std::invalid_argument ("Shapes don't match on addition between tensors");
     }
 
     applyAddition(other);
@@ -203,7 +219,7 @@ public:
 
   Tensor operator * (const Tensor& other) const {
     if (shape_ != other.shape_) {
-      throw "Shapes don't match on multiplication between tensors";
+      throw std::invalid_argument ("Shapes don't match on multiplication between tensors");
     }
 
     Tensor copyTensor (*this);
@@ -214,7 +230,7 @@ public:
   }
   Tensor& operator *= (const Tensor& other) {
     if (!checkShapes (other)) {
-      throw "Shapes don't match on subtraction between tensors";
+      throw std::invalid_argument ("Shapes don't match on multiplication between tensors");
     }
 
     applyMultiplication(other);
@@ -231,14 +247,14 @@ public:
   Tensor operator / (T scalar) const {
     Tensor copyTensor (*this);
 
-    copyTensor.applyDivision (*this);
+    copyTensor.applyDivision (scalar);
 
     return copyTensor;
   }
 
   Tensor operator / (const Tensor &other) const {
     if (shape_ != other.shape_) {
-      throw "Shapes don't match on division between tensors";
+      throw std::invalid_argument ("Shapes don't match on division between tensors");
     }
 
     Tensor copyTensor (*this);
@@ -250,7 +266,7 @@ public:
 
   Tensor& operator /= (const Tensor& other) {
     if (!checkShapes (other)) {
-      throw "Shapes don't match on subtraction between tensors";
+      throw std::invalid_argument ("Shapes don't match on division between tensors");
     }
 
     applyDivision(other);
@@ -275,7 +291,7 @@ public:
 
   Tensor operator - (const Tensor& other) const {
     if (shape_ != other.shape_) {
-      throw "Shapes don't match on subtraction between tensors";
+      throw std::invalid_argument ("Shapes don't match on subtraction between tensors");
     }
 
     Tensor copyTensor (*this);
@@ -287,7 +303,7 @@ public:
 
   Tensor& operator -= (const Tensor& other) {
     if (!checkShapes (other)) {
-      throw "Shapes don't match on subtraction between tensors";
+      throw std::invalid_argument ("Shapes don't match on subtraction between tensors");
     }
 
     applySubtraction(other);
@@ -301,31 +317,115 @@ public:
     return *this;
   }
 
-  Tensor matrixMultiplication (Tensor& other) {
-    if (getDimensions() != 2 || other.getDimensions() != 2) {
-      throw "Matrix multiplication is not supported for tensors of dimensions different than 2!";
+  Tensor matrixMultiplication (const Tensor& other) const {
+    
+    if (this->getDimensions() != 2 || other.getDimensions() != 2) {
+      throw std::runtime_error("Matrix multiplication is only supported for 2D tensors!");
     }
 
-    if (shape_[1] != other.shape_[0]) {
-      throw "Matrices are 2D, but their dimensions don't match for matrix multiplication";
+    const size_t M = this->shape_[0]; 
+    const size_t K = this->shape_[1]; 
+    const size_t N = other.shape_[1]; 
+
+    if (K != other.shape_[0]) {
+      throw std::runtime_error("Matrix dimensions do not match for multiplication");
     }
 
-    const std::size_t numRows = shape_[0], numColumns = other.shape_[1];
+    Tensor result({M, N}, T(0)); 
 
-    Tensor result ({numRows, numColumns}, 0);
+    const T* A = this->data_.data();
+    const T* B = other.data_.data();
+    T* C = result.data_.data();
 
-    for (std::size_t i = 0; i < numRows; ++i) {
-      for (std::size_t j = 0; j < numColumns; ++j) {
-        T& resultRef = result[{i, j}];
-        for (std::size_t k = 0; k < numColumns; ++k) {
-          resultRef += (*this)[{i, k}] * other[{k, j}];
-        }
-      }
+    const int block_size = 32;
+
+    for (size_t i0 = 0; i0 < M; i0 += block_size) {
+      for (size_t j0 = 0; j0 < N; j0 += block_size) {
+        for (size_t k0 = 0; k0 < K; k0 += block_size) {
+
+          for (size_t i = i0; i < std::min(i0 + block_size, M); ++i) {
+            for (size_t j = j0; j < std::min(j0 + block_size, N); ++j) {
+              T sum = 0;
+              for (size_t k = k0; k < std::min(k0 + block_size, K); ++k) {
+                sum += A[i * K + k] * B[k * N + j];
+              }
+              C[i * N + j] += sum; 
+           }
+         }
+       }
+     }
     }
 
     return result;
   }
 
+  Tensor matrixMultiplicationParallel (const Tensor& other) const {
+    if (this->getDimensions() != 2 || other.getDimensions() != 2) {
+      throw std::runtime_error ("Matrix multiplication is only supported for 2D tensors!");
+    }
+
+    const std::size_t M = shape_[0];
+    const std::size_t K = shape_[1];
+    const std::size_t N = other.shape_[1];
+
+    if (K != other.shape_[0]) {
+      throw std::runtime_error ("Matrix dimensions do not match for multiplication");
+    }
+
+    Tensor result ({M, N}, T (0));
+
+    if (M == 0 || N == 0 || K == 0) {
+      return result;
+    }
+
+    const T* A = data_.data ();
+    const T* B = other.data_.data ();
+    T* C = result.data_.data ();
+
+    constexpr std::size_t blockK = 64;
+    constexpr std::size_t blockJ = 256;
+
+
+    const std::size_t taskCount = std::min (M, availableCores * 4);
+    const std::size_t rowsPerTask = (M + taskCount - 1) / taskCount;
+
+    FutureVectorEmpty futures;
+
+    for (std::size_t rowBegin = 0; rowBegin < M; rowBegin += rowsPerTask) {
+      const std::size_t rowEnd = std::min (rowBegin + rowsPerTask, M);
+
+      futures.emplace_back (threadPool.submit ([=] {
+        for (std::size_t k0 = 0; k0 < K; k0 += blockK) {
+          const std::size_t kEnd = std::min (k0 + blockK, K);
+
+          for (std::size_t j0 = 0; j0 < N; j0 += blockJ) {
+            const std::size_t jEnd = std::min (j0 + blockJ, N);
+
+            for (std::size_t i = rowBegin; i < rowEnd; ++i) {
+              T* c = C + i * N;
+
+              for (std::size_t k = k0; k < kEnd; ++k) {
+                const T a = A[i * K + k];
+                const T* b = B + k * N;
+
+                for (std::size_t j = j0; j < jEnd; ++j) {
+                  c[j] += a * b[j];
+                }
+              }
+            }
+          }
+        }
+      }));
+    }
+
+    for (auto& future : futures) {
+      future.get ();
+    }
+
+    return result;
+  }
+
+ 
   T& operator [] (const std::vector<std::size_t> &indices) {
     const std::size_t index = getIndex (indices);
 
@@ -334,7 +434,7 @@ public:
 
   T& operator [] (const std::size_t index) {
     if (index >= data_.size()) {
-      throw "Index out of range";
+      throw std::out_of_range ("Index out of range");
     }
 
     return data_[index];
@@ -342,7 +442,7 @@ public:
 
   void setItem (py::tuple tuple, T value) {
     auto [positions, _] = getFlatPositionsAndCompressedShape(tuple);
-    
+
     for (auto& position : positions) {
       data_[position] = value;
     }
@@ -351,7 +451,11 @@ public:
   Tensor getItem (py::tuple tuple) {
     auto [positions, compressedShape] = getFlatPositionsAndCompressedShape(tuple);
 
-    Tensor newTensor {compressedShape, 0};
+    if (compressedShape.empty ()) {
+      compressedShape.push_back (1);
+    }
+
+    Tensor newTensor (compressedShape, T (0));
 
     std::size_t newTensorPosition = 0;
     for (const auto& position : positions) {
@@ -365,7 +469,7 @@ public:
 
   std::string to_string () {
     std::string tensorRepresentation;
-    if (shape_.size() == 1 || shape_.size() != 2) {
+    if (shape_.size() != 2) {
       tensorRepresentation = buildTensorRepresentation (getShapeString(), getSizeString(),
           flattenDataRepresentation());
     } else if (shape_.size() == 2) {
@@ -397,6 +501,10 @@ private:
   std::vector<T> data_;
 
   void initFromShape (const std::vector<std::size_t> &shape) {
+    if (shape.empty ()) {
+      throw std::invalid_argument ("Tensor shape cannot be empty");
+    }
+
     shape_ = shape;
 
     suffixProd_.resize(shape_.size());
@@ -422,11 +530,12 @@ private:
     }
   }
 
-  using FutureVector = std::vector<std::future<std::optional<T>>>;
+  using FutureVectorOptional = std::vector<std::future<std::optional<T>>>;
+  using FutureVectorEmpty = std::vector<std::future<void>>;
   using dataIter = typename std::vector<T>::iterator;
 
-  FutureVector splitAndGetFutureVector (std::function<std::optional<T>(T&)> func, std::size_t splits = availableCores) {
-    FutureVector futureVector;
+  FutureVectorOptional splitAndGetFutureVector (std::function<std::optional<T>(T&)> func, std::size_t splits = availableCores) {
+    FutureVectorOptional futureVector;
 
     const std::size_t blockLen = std::max (static_cast<std::size_t>(1), data_.size() / splits);
     // aici poate sa se reurneze lungime de splits + 1
@@ -436,6 +545,20 @@ private:
       dataIter iterBegin = data_.begin() + indexBegin, iterEnd = data_.begin() + indexEnd;
 
       futureVector.emplace_back (threadPool.submit(std::bind (&Tensor<T>::applyFunc, this, iterBegin, iterEnd, func)));
+    }
+
+    return futureVector;
+  }
+
+  FutureVectorEmpty splitAndGetEmptyFutureVector (const std::function<void(std::size_t, std::size_t)> &func, std::size_t splits = availableCores) {
+    FutureVectorEmpty futureVector;
+
+    const std::size_t blockLen = std::max (static_cast<std::size_t> (1), data_.size() / splits);
+
+    for (int i = 0; i < data_.size(); i += blockLen) {
+      std::size_t indexBegin = i, indexEnd = std::min (data_.size(), i + blockLen);
+
+      futureVector.emplace_back (threadPool.submit (std::bind (func, indexBegin, indexEnd)));
     }
 
     return futureVector;
@@ -468,7 +591,7 @@ private:
   std::string flattenDataRepresentation () const {
     std::string flatDataRepresentation = "[";
 
-    for (std::size_t value : data_) {
+    for (const T& value : data_) {
       flatDataRepresentation += std::to_string (value) + " ";
     }
 
@@ -518,7 +641,7 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector(myLog);
+    FutureVectorOptional futureVector = splitAndGetFutureVector(myLog);
     for (auto& future : futureVector) {
       future.get();
     }
@@ -531,7 +654,7 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector(myExp);
+    FutureVectorOptional futureVector = splitAndGetFutureVector(myExp);
     for (auto& future : futureVector) {
       future.get();
     }
@@ -544,22 +667,20 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector(mySin);
+    FutureVectorOptional futureVector = splitAndGetFutureVector(mySin);
     for (auto& future : futureVector) {
       future.get();
     }
   }
 
   void applyCos () {
-    Tensor copyTensor (*this);
-
     auto myCos = [] (T& value) -> std::optional<T> {
       value = std::cos (value);
 
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector(myCos);
+    FutureVectorOptional futureVector = splitAndGetFutureVector(myCos);
     for (auto& future : futureVector) {
       future.get();
     }
@@ -574,7 +695,7 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (myMult);
+    FutureVectorOptional futureVector = splitAndGetFutureVector (myMult);
 
     for (auto& future : futureVector) {
       future.get();
@@ -582,10 +703,18 @@ private:
   }
 
   void applyMultiplication (const Tensor& other) {
-    std::transform (data_.begin (), data_.end (), other.data_.begin(), data_.begin(),
-        [] (T a, T b) {
-        return a * b;
-    });
+    auto myPairMult = [&a = data_, &b = other.data_] (std::size_t start, std::size_t stop) {
+      std::transform (a.begin () + start, a.begin () + stop, b.begin() + start, a.begin() + start,
+          [] (T a, T b) {
+          return a * b;
+      });
+    };
+
+    FutureVectorEmpty futureVector = splitAndGetEmptyFutureVector(myPairMult);
+
+    for (auto &future : futureVector) {
+      future.get();
+    }
   }
 
   void applyDivision (T scalar) {
@@ -595,7 +724,7 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (myDiv);
+    FutureVectorOptional futureVector = splitAndGetFutureVector (myDiv);
 
     for (auto& future : futureVector) {
       future.get();
@@ -604,10 +733,18 @@ private:
   }
 
   void applyDivision (const Tensor& other) {
-    std::transform (data_.begin (), data_.end(), other.data_.begin(), data_.begin(),
-        [] (T a, T b) {
-        return a / b;
-    });
+    auto myPairDiv = [&a = data_, &b = other.data_] (std::size_t start, std::size_t stop) {
+      std::transform (a.begin () + start, a.begin () + stop, b.begin() + start, a.begin() + start,
+          [] (T a, T b) {
+          return a / b;
+      });
+    };
+
+    FutureVectorEmpty futureVector = splitAndGetEmptyFutureVector(myPairDiv);
+
+    for (auto &future : futureVector) {
+      future.get();
+    }    
   }
 
   void applyAddition (T scalar) {
@@ -617,7 +754,7 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (myAdd);
+    FutureVectorOptional futureVector = splitAndGetFutureVector (myAdd);
 
     for (auto& future : futureVector) {
       future.get();
@@ -626,10 +763,18 @@ private:
   }
 
   void applyAddition (const Tensor& other) {
-    std::transform (data_.begin(), data_.end(), other.data_.begin(), data_.begin(),
-        [] (T a, T b) {
-        return a + b;
-    });
+    auto myPairAdd = [&a = data_, &b = other.data_] (std::size_t start, std::size_t stop) {
+      std::transform (a.begin () + start, a.begin () + stop, b.begin() + start, a.begin() + start,
+          [] (T a, T b) {
+          return a + b;
+      });
+    };
+
+    FutureVectorEmpty futureVector = splitAndGetEmptyFutureVector(myPairAdd);
+
+    for (auto &future : futureVector) {
+      future.get();
+    }    
   }
 
   void applySubtraction (T scalar) {
@@ -639,7 +784,7 @@ private:
       return std::nullopt;
     };
 
-    FutureVector futureVector = splitAndGetFutureVector (mySub);
+    FutureVectorOptional futureVector = splitAndGetFutureVector (mySub);
 
     for (auto& future : futureVector) {
       future.get();
@@ -647,11 +792,18 @@ private:
   }
 
   void applySubtraction (const Tensor& other) {
-    std::transform (data_.begin(), data_.end(), other.data_.begin(), data_.begin(),
-        [] (T a, T b) {
+    auto myPairSub = [&a = data_, &b = other.data_] (std::size_t start, std::size_t stop) {
+      std::transform (a.begin () + start, a.begin () + stop, b.begin() + start, a.begin() + start,
+          [] (T a, T b) {
+          return a - b;
+      });
+    };
 
-        return a - b;
-    });
+    FutureVectorEmpty futureVector = splitAndGetEmptyFutureVector(myPairSub);
+
+    for (auto &future : futureVector) {
+      future.get();
+    }    
   }
 
   void checkPyListDim (py::handle handle, std::vector<std::size_t>& sizeRef, std::size_t depth = 0) {
@@ -659,14 +811,14 @@ private:
       if (depth == sizeRef.size()) {
         return;
       } else {
-        throw dimNotMatchError;
+        throw std::invalid_argument (dimNotMatchError);
       }
     }
 
     py::list list = handle.cast<py::list> ();
 
     if (depth >= sizeRef.size() || sizeRef[depth] != list.size()) {
-      throw dimNotMatchError;
+      throw std::invalid_argument (dimNotMatchError);
     }
 
     for (const auto& subList : list) {
@@ -694,7 +846,7 @@ private:
     py::list list = handle.cast<py::list> ();
 
     if (list.size() == 0) {
-      throw emptyListError;
+      throw std::invalid_argument (emptyListError);
     }
 
     sizeRef.push_back (list.size());
@@ -721,7 +873,7 @@ private:
     const std::size_t numDimensions = getDimensions();
 
     if (tupleLength > numDimensions) {
-      throw "The length of the tuple exceeds the number of dimensions";
+      throw std::invalid_argument ("The length of the tuple exceeds the number of dimensions");
     }
 
 
@@ -740,10 +892,9 @@ private:
 
           positions[i] = getVectorFromSlice (slice, shape_[i]);
         } else if (py::isinstance <py::int_> (handle)) {
-          std::cout <<  (handle.cast<size_t> ()) << '\n';
           positions[i] = {handle.cast<size_t> ()};
         } else {
-          throw "Unsupported argument given";
+          throw std::invalid_argument ("Unsupported argument given");
         }
       }
     }
@@ -787,12 +938,12 @@ private:
     }
 
     for (const auto& position : positions[dimension]) {
-      index += position * suffixProd_[dimension];
-      getIndicesInData(positions, index, dimension + 1, indices);
+      getIndicesInData(positions, index + position * suffixProd_[dimension], dimension + 1, indices);
     }
   }
 };
 
 #endif //TENSOR_H
+
 
 
